@@ -55,6 +55,14 @@ doc_events = {
         "on_submit": "attendance_customization.doctype_events.attendance_request.on_submit",
         "on_cancel": "attendance_customization.doctype_events.attendance_request.on_cancel",
     },
+    "Salary Slip": {
+        # before_save: deduct 0.5 payment day for genuinely unexplained Half Day
+        # attendance (no Leave Application linked) and re-price the slip against
+        # the corrected payment_days. See doctype_events/salary_slip.py for the
+        # two things this deliberately does NOT do (both confirmed wrong against
+        # SVCE's manual payroll figures on 2026-08-04).
+        "before_save": "attendance_customization.doctype_events.salary_slip.before_save",
+    },
 }
 
 # Override DocType Classes
@@ -74,6 +82,14 @@ scheduler_events = {
         # deducts 0.5 day salary for the absent working half.
         "0 6 * * *": [
             "attendance_customization.attendance_customization.tasks.half_day_absent_checker.check_half_day_no_show"
+        ],
+        # 6:30 AM: audit yesterday's holidays/weekly-offs for the two sandwich
+        # cases (leave taken as two separate applications either side of a
+        # holiday; unauthorized absence either side of a holiday) that HRMS's
+        # own holiday auto-marking doesn't account for. Runs after the 6 AM
+        # half-day checker so it sees that task's corrections too.
+        "30 6 * * *": [
+            "attendance_customization.attendance_customization.tasks.holiday_sandwich_processor.check_holiday_sandwich"
         ],
     }
 }

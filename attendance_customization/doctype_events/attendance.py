@@ -27,6 +27,7 @@ def validate(doc, method):
     """
     _enforce_checkin_pair_rule(doc)
     _ensure_half_day_attendance(doc)
+    _correct_overhours_and_stray_flags(doc)
 
     if doc.status == "Present" and doc.late_entry == 1:
         update_late_strike_count(doc)
@@ -174,6 +175,65 @@ def _ensure_half_day_attendance(doc):
         # a valid IN+OUT pair arrives. Never assume the employee will come in.
         doc.leave_application = leave.name
         doc.half_day_status = "Absent"
+
+
+# ─────────────────────────────────────────────
+# Over-hours misclassification / stray-flag correction
+# ─────────────────────────────────────────────
+#
+# These three checks were originally deployed as an ad-hoc Server Script
+# directly on the live site (2026-08-02/04) while tracking down why some
+# employees' payroll didn't match manual figures. Ported into the app
+# proper for the same reason as salary_slip.py -- version control instead
+# of a hand-maintained Server Script.
+
+def _correct_overhours_and_stray_flags(doc):
+    """
+    Three independent, narrowly-scoped corrections that run on every
+    Attendance save, after the half-day logic above has already had its
+    say:
+
+      Case B (over-hours): status="Half Day" but working_hours meets or
+        exceeds this shift's own half-day threshold -- i.e. the employee
+        actually worked a full (or over-full) day, so it isn't a real half
+        day at all. Reclassify to Present. Confirmed live: ~28 records
+        across ~20 employees where working_hours ran as high as 9.58,
+        still sitting at "Half Day" because leave/attendance-request logic
+        elsewhere had touched the record without re-checking hours.
+
+      Case C (bad punch): status="Half Day", half_day_status="Present",
+        but working_hours is zero/blank with no leave and no attendance
+        request -- a single stray punch with nothing to justify treating
+        it as a worked half day. Reclassify to Absent.
+
+      Case D (stray flag): status="Present" with a leftover
+        half_day_status="Absent" from an earlier corruption cycle. Simply
+        clear the field -- it has no meaning on a full Present day and
+        payroll should never look at it there.
+    """
+    if doc.status == "Half Day":
+        threshold = None
+        if doc.shift:
+            threshold = frappe.db.get_value("Shift Type", doc.shift, "working_hours_threshold_for_half_day")
+        if not threshold:
+            threshold = 7.8
+
+        # Case B
+        if doc.half_day_status == "Present" and doc.working_hours and doc.working_hours >= threshold:
+            doc.status = "Present"
+            doc.half_day_status = None
+            return  # re-evaluate as a plain Present next save if anything else needs fixing
+
+        # Case C
+        if (doc.half_day_status == "Present" and (not doc.working_hours or doc.working_hours == 0)
+                and not doc.leave_application and not doc.attendance_request):
+            doc.status = "Absent"
+            doc.half_day_status = None
+            return
+
+    # Case D
+    if doc.status == "Present" and doc.half_day_status == "Absent":
+        doc.half_day_status = None
 
 
 # ─────────────────────────────────────────────

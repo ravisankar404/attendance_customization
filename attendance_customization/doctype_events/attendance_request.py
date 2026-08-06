@@ -1,5 +1,10 @@
 import frappe
 
+from attendance_customization.attendance_customization.utils.checkin_pair import (
+    get_checkin_pair,
+    get_unlinked_checkin_pair,
+)
+
 
 # ─────────────────────────────────────────────
 # Document event hooks (registered in hooks.py)
@@ -78,6 +83,12 @@ def _link_unlinked_checkins(employee, half_day_date):
     SKIPS entirely if both in_time and out_time are already set — meaning
     mark_attendance ran before the Attendance Request was approved, in which
     case the times are already on the record and we just need to sync status.
+
+    NOTE (fixed August 2026): pairing used to require a checkin explicitly
+    typed "IN" or "OUT" (log_type), which is unreliable in production — see
+    utils.checkin_pair for the root-cause writeup. This now uses
+    get_unlinked_checkin_pair(), which falls back to "earliest unlinked
+    checkin = in, latest unlinked checkin = out" regardless of log_type.
     """
     attendance = frappe.db.get_value(
         "Attendance",
@@ -98,35 +109,19 @@ def _link_unlinked_checkins(employee, half_day_date):
     if attendance.in_time and attendance.out_time:
         return
 
-    checkins = frappe.get_all(
-        "Employee Checkin",
-        filters=[
-            ["employee", "=", employee],
-            ["time", "between", [
-                "{} 00:00:00".format(half_day_date),
-                "{} 23:59:59".format(half_day_date),
-            ]],
-            ["attendance", "is", "not set"],
-        ],
-        fields=["name", "log_type", "time"],
-        order_by="time asc",
-    )
+    pair = get_unlinked_checkin_pair(employee, half_day_date)
+    checkins = pair["checkins"]
 
     if not checkins:
         return
 
-    in_time = attendance.in_time
-    out_time = attendance.out_time
     time_updates = {}
+    if pair["in_time"] and not attendance.in_time:
+        time_updates["in_time"] = pair["in_time"]
+    if pair["out_time"] and not attendance.out_time:
+        time_updates["out_time"] = pair["out_time"]
 
     for checkin in checkins:
-        if checkin.log_type == "IN" and not in_time:
-            time_updates["in_time"] = checkin.time
-            in_time = checkin.time
-        elif checkin.log_type == "OUT" and not out_time:
-            time_updates["out_time"] = checkin.time
-            out_time = checkin.time
-
         frappe.db.set_value("Employee Checkin", checkin.name, "attendance", attendance.name)
 
     if time_updates:
@@ -185,10 +180,14 @@ def _unlink_checkins_from_cancelled_attendance(employee, half_day_date):
 
 def _sync_half_day_status(employee, half_day_date):
     """
-    Read the current in_time/out_time on the Half Day attendance and write
+    Read the resulting checkin pair state (across ALL checkins that day, not
+    just this attendance's own in_time/out_time fields) and write
     half_day_status:
-      - Both set → "Present"  (employee worked the other half)
-      - One or neither → "Absent"
+      - Valid pair    → "Present"  (employee worked the other half)
+      - Pair incomplete → "Absent"
+
+    NOTE (fixed August 2026): now uses get_checkin_pair() instead of trusting
+    only the attendance's own in_time/out_time — see utils.checkin_pair.
     """
     attendance = frappe.db.get_value(
         "Attendance",
@@ -205,7 +204,9 @@ def _sync_half_day_status(employee, half_day_date):
     if not attendance:
         return
 
-    expected = "Present" if (attendance.in_time and attendance.out_time) else "Absent"
+    pair = get_checkin_pair(employee, half_day_date)
+    has_pair = pair["has_pair"] or (attendance.in_time and attendance.out_time)
+    expected = "Present" if has_pair else "Absent"
 
     if attendance.half_day_status != expected:
         frappe.db.set_value("Attendance", attendance.name, "half_day_status", expected)

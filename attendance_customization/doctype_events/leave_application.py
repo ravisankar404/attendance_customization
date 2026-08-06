@@ -1,5 +1,7 @@
 import frappe
 
+from attendance_customization.attendance_customization.utils.checkin_pair import get_unlinked_checkin_pair
+
 
 # ─────────────────────────────────────────────
 # Document event hooks
@@ -122,19 +124,14 @@ def _link_checkins(leave_doc):
     if not attendance:
         return
 
-    checkins = frappe.get_all(
-        "Employee Checkin",
-        filters=[
-            ["employee", "=", employee],
-            ["time", "between", [
-                "{} 00:00:00".format(half_day_date),
-                "{} 23:59:59".format(half_day_date),
-            ]],
-            ["attendance", "is", "not set"],
-        ],
-        fields=["name", "log_type", "time"],
-        order_by="time asc",
-    )
+    # NOTE (fixed August 2026): pair completeness used to be decided from each
+    # checkin's log_type strictly ("IN"/"OUT"), which is unreliable in
+    # production and was the root cause of a 6,000+ record corruption
+    # incident. get_unlinked_checkin_pair() falls back to chronological
+    # first/last checkin when two or more exist for the day, regardless of
+    # log_type — see utils.checkin_pair for details.
+    pair = get_unlinked_checkin_pair(employee, half_day_date)
+    checkins = pair["checkins"]
 
     if not checkins:
         # No unlinked checkins found — mark_attendance may have already run before
@@ -146,29 +143,23 @@ def _link_checkins(leave_doc):
             frappe.db.set_value("Attendance", attendance.name, "half_day_status", "Present")
         return
 
-    in_time = attendance.in_time
-    out_time = attendance.out_time
+    in_time = attendance.in_time or pair["in_time"]
+    out_time = attendance.out_time or pair["out_time"]
+
+    update = {}
+    if pair["in_time"] and not attendance.in_time:
+        update["in_time"] = pair["in_time"]
+    if pair["out_time"] and not attendance.out_time:
+        update["out_time"] = pair["out_time"]
+    if update:
+        frappe.db.set_value("Attendance", attendance.name, update)
 
     for checkin in checkins:
-        update = {}
-
-        if checkin.log_type == "IN" and not in_time:
-            update["in_time"] = checkin.time
-            in_time = checkin.time
-
-        elif checkin.log_type == "OUT" and not out_time:
-            update["out_time"] = checkin.time
-            out_time = checkin.time
-
-        if update:
-            frappe.db.set_value("Attendance", attendance.name, update)
-
         frappe.db.set_value("Employee Checkin", checkin.name, "attendance", attendance.name)
 
-    # Set half_day_status based on pair completeness.
-    # Untyped checkins (no log_type) count as valid — legacy device support.
-    has_untyped = any(not c.log_type for c in checkins)
-    if (in_time and out_time) or has_untyped:
+    # Set half_day_status based on pair completeness (has_pair already
+    # accounts for the untyped-single-punch benefit-of-the-doubt case).
+    if pair["has_pair"]:
         frappe.db.set_value("Attendance", attendance.name, "half_day_status", "Present")
     else:
         # Only one typed punch → incomplete → HD/A.
@@ -180,7 +171,7 @@ def _link_checkins(leave_doc):
         "half_day_status={}".format(
             attendance.name,
             len(checkins),
-            "Present" if (in_time and out_time) else "Absent",
+            "Present" if pair["has_pair"] else "Absent",
         )
     )
 

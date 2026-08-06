@@ -1,6 +1,8 @@
 import frappe
 from frappe.utils import getdate
 
+from attendance_customization.attendance_customization.utils.checkin_pair import get_checkin_pair
+
 
 def after_insert(doc, method):
     """
@@ -11,33 +13,36 @@ def after_insert(doc, method):
         to it and set in_time/out_time so mark_attendance doesn't reprocess it.
 
     PAIR REQUIREMENT — HD/P vs HD/A:
-        Valid attendance for the working half requires BOTH an IN and an OUT punch.
-        This function keeps half_day_status in sync with the resulting pair state
-        EVERY time a checkin arrives — not just the first time.
+        Valid attendance for the working half requires a completed checkin pair
+        for the day. This function keeps half_day_status in sync with the
+        resulting pair state EVERY time a checkin arrives — not just the first
+        time.
+
+        NOTE (fixed August 2026): pair completeness used to be decided purely
+        from doc.log_type ("IN"/"OUT"), which is unreliable in production — the
+        device/sync sometimes leaves it blank or mislabels punches, which was
+        the root cause of a 6,000+ record corruption incident (genuine HD/P
+        records wrongly flipped to HD/A because two real checkins both came
+        back tagged the same type). Pair state is now computed by
+        utils.checkin_pair.get_checkin_pair(), which falls back to "earliest
+        checkin = in, latest checkin = out" whenever two or more checkins
+        exist for the day, regardless of log_type. in_time/out_time are still
+        only written from this specific doc's log_type when it's usable, to
+        avoid touching times set by legacy/manual data — but the has_pair
+        decision itself no longer depends on log_type being correct.
 
         Two branches depending on whether leave_application is already set:
 
         BRANCH A — leave_application IS set on attendance:
             Sync half_day_status with the resulting pair state.
-            - Now has IN + OUT → half_day_status = "Present" (HD/P).
-            - Only one of the pair → half_day_status = "Absent"  (HD/A).
-            This correctly handles:
-              • Leave was approved, only IN existed → "Absent". OUT arrives → "Present".
-              • Leave was approved, both existed → already "Present", no change.
+            - Now has a valid pair → half_day_status = "Present" (HD/P).
+            - Pair incomplete      → half_day_status = "Absent"  (HD/A).
 
         BRANCH B — leave_application NOT set. Two sub-cases:
             B1) 6 AM checker removed it (biometric delay): re-link leave_application
                 only when the pair is now complete.
-                - Pair complete → restore leave_application + half_day_status = "Present".
-                - Pair incomplete → do nothing; wait for the other punch.
             B2) Attendance was created from an Attendance Request (never had a
                 leave_application): just set half_day_status based on pair.
-                - Pair complete → half_day_status = "Present".
-                - Pair incomplete → do nothing.
-
-        Untyped checkins (log_type blank): can't determine pair from type alone,
-        so if the attendance already has in_time set, treat the untyped punch as
-        the OUT (and vice versa). If neither time is set, treat untyped as valid.
 
     FOR PRE-LEAVE CHECKINS:
         Checkins that arrive before leave approval have no Half Day attendance yet.
@@ -46,9 +51,6 @@ def after_insert(doc, method):
     EDGE CASES:
     - doc.time is None                      → return early.
     - No Half Day attendance for date       → return early (normal working day).
-    - log_type IN  but in_time  already set → skip time update, still evaluate pair.
-    - log_type OUT but out_time already set → skip time update, still evaluate pair.
-    - log_type missing                      → link only; treat as valid if any time exists.
     """
     if not doc.time:
         return
@@ -72,23 +74,26 @@ def after_insert(doc, method):
 
     update = {}
 
-    # ── Step 1: update in_time / out_time ────────────────────────────────────
+    # ── Step 1: update in_time / out_time from THIS checkin when its own
+    #    log_type is usable (still respected when correct -- we're not
+    #    discarding good data, just no longer trusting it exclusively). ──
     if doc.log_type == "IN" and not attendance.in_time:
         update["in_time"] = doc.time
     elif doc.log_type == "OUT" and not attendance.out_time:
         update["out_time"] = doc.time
 
-    # ── Step 2: compute resulting pair state after this update ────────────────
-    # Use the times that will be on the attendance AFTER the update is saved.
-    resulting_in = update.get("in_time") or attendance.in_time
-    resulting_out = update.get("out_time") or attendance.out_time
+    # ── Step 2: compute resulting pair state from ALL checkins that day,
+    #    tolerant of missing/incorrect log_type (see module docstring). ──
+    pair = get_checkin_pair(doc.employee, checkin_date)
+    has_pair = pair["has_pair"]
 
-    if not doc.log_type:
-        # Untyped checkin: device doesn't send IN/OUT — can't validate pair type.
-        # Treat as valid immediately (benefit of the doubt for legacy devices).
-        has_pair = True
-    else:
-        has_pair = bool(resulting_in and resulting_out)
+    # If the resilient lookup found times we don't have on the attendance yet
+    # (e.g. this doc's log_type was blank/wrong but a sibling checkin gives us
+    # a usable pair), backfill them too.
+    if pair["in_time"] and not (update.get("in_time") or attendance.in_time):
+        update["in_time"] = pair["in_time"]
+    if pair["out_time"] and not (update.get("out_time") or attendance.out_time):
+        update["out_time"] = pair["out_time"]
 
     # ── Step 3: sync half_day_status with pair state ──────────────────────────
     if attendance.leave_application:

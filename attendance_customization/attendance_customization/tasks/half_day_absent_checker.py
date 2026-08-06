@@ -1,6 +1,8 @@
 import frappe
 from frappe.utils import add_days, getdate, nowdate
 
+from attendance_customization.attendance_customization.utils.checkin_pair import get_checkin_pair
+
 
 def check_half_day_no_show(date=None):
     """
@@ -15,13 +17,20 @@ def check_half_day_no_show(date=None):
         checkins), the system should reflect: leave for one half + absent for other.
 
     VALID PAIR REQUIREMENT:
-        A valid attendance for the working half requires BOTH an IN checkin AND
-        an OUT checkin. If the employee only has one punch (forgot to check out,
-        or device missed one swipe), that is treated the same as not coming in:
-          → leave_application removed, half_day_status = "Absent" → HD/A.
+        A valid attendance for the working half requires two checkins for the
+        day (earliest treated as IN, latest as OUT), or a single untyped punch.
+
+        NOTE (fixed August 2026): this used to require exactly one checkin
+        typed "IN" and one typed "OUT" (COUNT(DISTINCT log_type) = 2). That was
+        the actual root cause of a 6,000+ record corruption incident: the
+        biometric device / sync sometimes mislabels or blanks log_type, so two
+        genuine checkins could both end up tagged the same type and this task
+        would wrongly conclude "no valid pair" and wipe out a correct HD/P
+        record. See utils.checkin_pair.get_checkin_pair for the resilient
+        chronological fallback that replaced the log_type-only check.
 
     FIX:
-        If an employee has a Half Day leave attendance but no valid IN+OUT checkin
+        If an employee has a Half Day leave attendance but no valid checkin
         pair for that date, we remove the leave_application link and set
         half_day_status="Absent" on the attendance record.
 
@@ -36,19 +45,14 @@ def check_half_day_no_show(date=None):
         Gives the full working day (and any delayed biometric syncs) to record
         both check-in AND check-out before we declare the employee absent.
 
-    EDGE CASE — biometric failure / device without log_type:
-        If the device doesn't send log_type (IN/OUT), checkins with a blank
-        log_type are treated as a valid signal that the employee was present —
-        benefit of the doubt. HR can manually correct if needed.
-
     EDGE CASE — late biometric sync after this task runs:
         employee_checkin.after_insert will restore leave_application and set
         half_day_status="Present" when a late checkin arrives — but only if
-        the new checkin completes a valid IN+OUT pair for that date.
+        the new checkin completes a valid pair for that date.
     """
     yesterday = getdate(date) if date else getdate(add_days(nowdate(), -1))
 
-    # Query 1: all submitted Half Day attendances with leave linked for yesterday.
+    # Query: all submitted Half Day attendances with leave linked for yesterday.
     attendances = frappe.get_all(
         "Attendance",
         filters=[
@@ -63,36 +67,17 @@ def check_half_day_no_show(date=None):
     if not attendances:
         return
 
-    employees_on_leave = {a.employee: a.name for a in attendances}
+    no_show_att_names = []
+    no_show_employees = []
 
-    # Query 2: employees who have a valid IN+OUT pair for yesterday.
-    # Also treat untyped checkins (log_type IS NULL) as valid — legacy device support.
-    # Two separate sub-queries unioned to keep the SQL readable and indexed.
-    employees_with_valid_pair = set(frappe.db.sql_list("""
-        SELECT employee
-        FROM `tabEmployee Checkin`
-        WHERE employee IN %(employees)s
-          AND DATE(time) = %(date)s
-          AND log_type IN ('IN', 'OUT')
-        GROUP BY employee
-        HAVING COUNT(DISTINCT log_type) = 2
+    for att in attendances:
+        pair = get_checkin_pair(att.employee, yesterday)
+        if not pair["has_pair"]:
+            no_show_att_names.append(att.name)
+            no_show_employees.append(att.employee)
 
-        UNION
-
-        SELECT DISTINCT employee
-        FROM `tabEmployee Checkin`
-        WHERE employee IN %(employees)s
-          AND DATE(time) = %(date)s
-          AND (log_type IS NULL OR log_type = '')
-    """, {"employees": list(employees_on_leave.keys()), "date": yesterday}))
-
-    # Employees without a valid pair = absent/incomplete for working half → HD/A.
-    no_show_employees = set(employees_on_leave.keys()) - employees_with_valid_pair
-
-    if not no_show_employees:
+    if not no_show_att_names:
         return
-
-    no_show_att_names = [employees_on_leave[e] for e in no_show_employees]
 
     try:
         frappe.db.sql("""
@@ -103,7 +88,7 @@ def check_half_day_no_show(date=None):
 
         frappe.logger().info(
             "half_day_absent_checker [{}]: {} employee(s) changed to HD/A "
-            "(no valid IN+OUT pair for working half): {}".format(
+            "(no valid checkin pair for working half): {}".format(
                 yesterday, len(no_show_employees), ", ".join(no_show_employees)
             )
         )
