@@ -103,6 +103,12 @@ def process_employee_penalties(employee, policy):
                   AND leave_application IS NOT NULL
                   AND leave_application != ''
               )
+                            -- Days covered by an approved leave or Attendance Request are
+              -- left to HR: they are neither counted as lates nor penalized.
+              -- (Penalty records clear both links when created, so they still
+              -- appear here and keep resetting the counter.)
+              AND (leave_application IS NULL OR leave_application = '')
+              AND (attendance_request IS NULL OR attendance_request = '')
             ORDER BY attendance_date
         """, (employee, effective_start, month_end), as_dict=True)
 
