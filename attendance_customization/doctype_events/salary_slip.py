@@ -58,6 +58,10 @@ def _deduct_unexplained_half_days(doc):
         AND a.attendance_date BETWEEN %s AND %s
         AND a.status = 'Half Day'
         AND (a.leave_application IS NULL OR a.leave_application = '')
+                -- A Half Day whose other half is Absent (late-penalty Half
+        -- Days, no-show Half Days) is already deducted 0.5 day by Frappe's
+        -- native calculation. Deducting here too made it 1.0 day (Nov 2026).
+        AND (a.half_day_status IS NULL OR a.half_day_status != 'Absent')
         AND a.docstatus = 1
     """, (doc.employee, doc.start_date, doc.end_date))[0][0]
 
